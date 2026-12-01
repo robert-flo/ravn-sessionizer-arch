@@ -1,0 +1,6 @@
+pkgname: ravn-sessionizer
+fuente: robert-flo/ravn-sessionizer
+canal: stable
+template_ref: fddcf0576600d5dfadacce6d0a25ae8ddf209502
+extras:
+  - LICENSE

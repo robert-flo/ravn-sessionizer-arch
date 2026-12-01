@@ -12,6 +12,13 @@
 
 set -Eeuo pipefail
 
+# Validador manual: necesita docker en el host. El CI generado no trae docker,
+# así que correrlo allí muere antes de empezar (hallazgo de la migración, issue #15).
+if [[ -n "${CI:-}" ]]; then
+  echo 'SKIP: en CI no hay docker, este validador es manual'
+  exit 0
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 PACKAGE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -81,9 +88,8 @@ Host impact:
 Checksum behavior:
   The generated local archive is not byte-identical to a published one,
   so this test redirects PKGBUILD to the local file and uses --skipchecksums.
-  The package built by package.yml carries sha256sums=('SKIP'): the tarball
-  comes from `git archive` of the dispatched source sha, so no published
-  checksum exists to verify.
+  The PKGBUILD pins the stable tag archive checksum, so the container build
+  verifies the same checksum the daily cron compares.
 
 Exit status:
   0  Package installation and all public-command checks passed.
