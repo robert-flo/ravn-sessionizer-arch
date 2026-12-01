@@ -17,7 +17,7 @@ pkgbase = ravn-sessionizer
 	optdepends = tobi-try: clonar con try exec … clone los repos que falten (SES_CLONE_CMD)
 	options = !debug
 	backup = etc/ravn/sessionizer.conf
-	source = ravn-sessionizer-0.2.0.tar.gz
-	sha256sums = SKIP
+	source = ravn-sessionizer-0.2.0.tar.gz::https://github.com/robert-flo/ravn-sessionizer/archive/refs/tags/v0.2.0.tar.gz
+	sha256sums = dbe7fe73b4b23f5d16f921f8e409d5173acb75d6052977ae3bf36c4b38c341e0
 
 pkgname = ravn-sessionizer

@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
 
-# Fast, network-free contract tests for the guarded package updater.
-#
-# The release-tag automation is retired (update-upstream.yml, check_upstream.sh,
-# sync_upstream.sh, validate-release-archive.sh, make test-release): package.yml
-# builds the package from the dispatched source sha and PKGBUILD keeps
-# sha256sums=('SKIP'). update_package.sh survives only as a guarded tool: it
-# must die instead of overwriting the SKIP entry, under any input.
+# Fast, network-free contract tests for the upstream package automation.
 
 set -Eeuo pipefail
 
@@ -14,6 +8,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly SCRIPT_DIR
 PACKAGE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 readonly PACKAGE_DIR
+# shellcheck disable=SC2016 # Literal PKGBUILD line, expanded by makepkg.
+readonly SOURCE_LINE='source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")'
 
 test_dir=""
 
@@ -28,109 +24,162 @@ assert_file_line() {
   grep -Fxq "$expected" "$path" || die "missing '$expected' in $path"
 }
 
-FIXED_CHECKSUM='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+setup() {
+  test_dir="$(mktemp -d "${TMPDIR:-/tmp}/ravn-sessionizer-automation-test.XXXXXX")"
+  trap 'rm -rf "$test_dir"' EXIT
+  mkdir -p "$test_dir/bin"
+  cp "$PACKAGE_DIR/PKGBUILD" "$test_dir/PKGBUILD"
 
-write_pkgbuild_fixture() { # write_pkgbuild_fixture <path> <first-checksum>
-  cat > "$1" <<FIXTURE_PKGBUILD
-pkgname=ravn-sessionizer
-pkgver=0.2.0
-pkgrel=1
-pkgdesc='Fixture del updater guardado'
-arch=('any')
-url='https://github.com/robert-flo/ravn-sessionizer'
-license=('MIT')
-makedepends=('make')
-depends=('bash')
-source=("ravn-sessionizer-0.2.0.tar.gz")
-sha256sums=(
-  '$2'
-)
+  cat > "$test_dir/bin/gh" <<'MOCK_GH'
+#!/usr/bin/env bash
+# El contrato de la plantilla resuelve el tag estable con
+# `gh api repos/<fuente>/tags --jq '.[].name'`: nada de releases/latest.
+# Sin tags (o con el repo ausente) la lista sale vacía o el llamado falla y
+# el script sale limpio con el aviso (issue #11).
+if [[ -n ${MOCK_GH_REPO_MISSING:-} ]]; then
+  printf 'gh: Not Found (HTTP 404)\n' >&2
+  exit 1
+fi
+if [[ -n ${MOCK_GH_NO_RELEASES:-} ]]; then
+  exit 0
+fi
+printf '%s\n' 'v9.8.7'
+MOCK_GH
 
-package() {
-  :
-}
-FIXTURE_PKGBUILD
-}
-
-test_retired_automation_is_gone() {
-  local gone
-  for gone in \
-    .github/workflows/update-upstream.yml \
-    scripts/check_upstream.sh \
-    scripts/sync_upstream.sh \
-    tests/validate-release-archive.sh \
-    tests/lib/container-verify-source.sh; do
-    [[ ! -e "$PACKAGE_DIR/$gone" ]] || die "the retired release automation is back: $gone"
-  done
-  if grep -qF 'test-release' "$PACKAGE_DIR/make/package.mk"; then
-    die 'make/package.mk still wires the retired test-release target'
+  cat > "$test_dir/bin/curl" <<'MOCK_CURL'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+output=""
+while (($#)); do
+  if [[ $1 == --output ]]; then
+    output="$2"
+    shift 2
+  else
+    shift
   fi
-  if grep -qF 'sync_upstream.sh' "$PACKAGE_DIR/make/package.mk"; then
-    die 'make/package.mk still wires the retired update-upstream target'
-  fi
+done
+[[ -n $output ]]
+printf '%s\n' 'deterministic upstream archive fixture' > "$output"
+MOCK_CURL
+
+  cat > "$test_dir/bin/jq" <<'MOCK_JQ'
+#!/usr/bin/env bash
+# Stub: check_upstream.sh lo exige con require_command y no lo llama (el
+# --jq de gh api corre dentro de gh). El ci.yml generado no instala jq.
+exit 0
+MOCK_JQ
+  chmod +x "$test_dir/bin/gh" "$test_dir/bin/curl" "$test_dir/bin/jq"
 }
 
-test_root_has_no_stray_files() {
-  # La raíz del repo lleva solo el arbol conocido. Un archivo suelto aca
-  # es basura de verificacion (asi entro el touch de 0 bytes del PR #14)
-  # y no debe volver a entrar: cualquier nombre fuera de la lista muere.
-  local known root_file
-  known=' .SRCINFO .gitignore LICENSE Makefile PKGBUILD README.md '
-  while IFS= read -r root_file; do
-    [[ $known == *" $root_file "* ]] || die "stray file at the repository root: $root_file"
-  done < <(find "$PACKAGE_DIR" -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+test_check_detects_release() {
+  local output_file="$test_dir/check-output"
+  local expected_checksum
+
+  expected_checksum="$(printf '%s\n' 'deterministic upstream archive fixture' | sha256sum | awk '{print $1}')"
+  PATH="$test_dir/bin:$PATH" \
+    PKGBUILD_PATH="$test_dir/PKGBUILD" \
+    GITHUB_OUTPUT="$output_file" \
+    "$PACKAGE_DIR/scripts/check_upstream.sh" > /dev/null
+
+  assert_file_line 'changed=true' "$output_file"
+  assert_file_line 'upstream_tag=v9.8.7' "$output_file"
+  assert_file_line 'upstream_version=9.8.7' "$output_file"
+  assert_file_line "archive_sha256=$expected_checksum" "$output_file"
 }
 
-test_update_refuses_to_overwrite_skip() {
-  local fixture="$test_dir/skip-PKGBUILD"
-  write_pkgbuild_fixture "$fixture" 'SKIP'
-  local before
-  before="$(cat "$fixture")"
+test_check_exits_clean_without_releases() {
+  local output_file="$test_dir/no-releases-output"
+  local log="$test_dir/no-releases.log"
+  local status=0
 
-  if PKGBUILD_PATH="$fixture" UPSTREAM_VERSION=9.8.7 \
-       ARCHIVE_SHA256="$FIXED_CHECKSUM" \
-       "$PACKAGE_DIR/scripts/update_package.sh" > "$test_dir/skip.out" 2>&1; then
-    die 'update_package.sh overwrote the SKIP entry instead of dying'
-  fi
-  grep -qF 'SKIP' "$test_dir/skip.out" || die 'the SKIP refusal does not name SKIP'
-  [[ "$(cat "$fixture")" == "$before" ]] || die 'the SKIP refusal mutated the PKGBUILD'
+  MOCK_GH_NO_RELEASES=1 \
+    PATH="$test_dir/bin:$PATH" \
+    PKGBUILD_PATH="$test_dir/PKGBUILD" \
+    GITHUB_OUTPUT="$output_file" \
+    "$PACKAGE_DIR/scripts/check_upstream.sh" >"$log" 2>&1 || status=$?
+
+  [[ $status -eq 0 ]] \
+    || die "an upstream without releases must exit 0 (got $status): $(cat "$log")"
+  grep -q 'nada que actualizar' "$log" \
+    || die "missing the no-releases report: $(cat "$log")"
+  grep -qxF 'changed=false' "$output_file" \
+    || die "a run without tags must record changed=false: $(cat "$output_file")"
+  grep -qxF 'sin_tags=true' "$output_file" \
+    || die "a run without tags must record sin_tags=true: $(cat "$output_file")"
 }
 
-test_update_still_serves_a_fixed_checksum() {
-  local fixture="$test_dir/fixed-PKGBUILD"
-  write_pkgbuild_fixture "$fixture" "$FIXED_CHECKSUM"
+test_check_survives_missing_upstream_repo() {
+  local log="$test_dir/repo-missing.log"
+  local status=0
 
-  PKGBUILD_PATH="$fixture" UPSTREAM_VERSION=9.8.7 \
-    ARCHIVE_SHA256="$FIXED_CHECKSUM" \
-    "$PACKAGE_DIR/scripts/update_package.sh" > "$test_dir/fixed.out" 2>&1
+  MOCK_GH_REPO_MISSING=1 \
+    PATH="$test_dir/bin:$PATH" \
+    PKGBUILD_PATH="$test_dir/PKGBUILD" \
+    "$PACKAGE_DIR/scripts/check_upstream.sh" >"$log" 2>&1 || status=$?
 
-  assert_file_line 'pkgver=9.8.7' "$fixture"
-  assert_file_line 'pkgrel=1' "$fixture"
-  assert_file_line "  '$FIXED_CHECKSUM'" "$fixture"
+  [[ $status -eq 0 ]] \
+    || die "a missing upstream repo must not fail the run (issue #11): $(cat "$log")"
+  grep -q 'nada que actualizar' "$log" \
+    || die "missing the unreadable-source report: $(cat "$log")"
+}
+
+test_update_changes_version_and_resets_release() {
+  local checksum
+  checksum="$(printf '%s\n' 'deterministic upstream archive fixture' | sha256sum | awk '{print $1}')"
+
+  PKGBUILD_PATH="$test_dir/PKGBUILD" \
+    UPSTREAM_VERSION=9.8.7 \
+    ARCHIVE_SHA256="$checksum" \
+    "$PACKAGE_DIR/scripts/update_package.sh" > /dev/null
+
+  assert_file_line 'pkgver=9.8.7' "$test_dir/PKGBUILD"
+  assert_file_line 'pkgrel=1' "$test_dir/PKGBUILD"
+  assert_file_line "  '$checksum'" "$test_dir/PKGBUILD"
+  # The source stays the parametrized tag archive, so the bumped pkgver is
+  # exactly what makepkg downloads (no vendored tarball to refresh).
+  assert_file_line "$SOURCE_LINE" "$test_dir/PKGBUILD"
+}
+
+test_pkgbuild_uses_tag_archive() {
+  assert_file_line "$SOURCE_LINE" "$PACKAGE_DIR/PKGBUILD"
+  assert_file_line "url='https://github.com/robert-flo/ravn-sessionizer'" "$PACKAGE_DIR/PKGBUILD"
+}
+
+test_check_sees_matching_package() {
+  local output_file="$test_dir/matching-output"
+
+  PATH="$test_dir/bin:$PATH" \
+    PKGBUILD_PATH="$test_dir/PKGBUILD" \
+    GITHUB_OUTPUT="$output_file" \
+    "$PACKAGE_DIR/scripts/check_upstream.sh" > /dev/null
+
+  assert_file_line 'changed=false' "$output_file"
 }
 
 test_same_version_checksum_change_increments_release() {
-  local fixture="$test_dir/bump-PKGBUILD"
-  write_pkgbuild_fixture "$fixture" "$FIXED_CHECKSUM"
+  local checksum
+  checksum="$(printf 'b%.0s' {1..64})"
 
-  PKGBUILD_PATH="$fixture" UPSTREAM_VERSION=0.2.0 \
-    ARCHIVE_SHA256="$FIXED_CHECKSUM" \
-    "$PACKAGE_DIR/scripts/update_package.sh" > "$test_dir/bump.out" 2>&1
+  PKGBUILD_PATH="$test_dir/PKGBUILD" \
+    UPSTREAM_VERSION=9.8.7 \
+    ARCHIVE_SHA256="$checksum" \
+    "$PACKAGE_DIR/scripts/update_package.sh" > /dev/null
 
-  assert_file_line 'pkgver=0.2.0' "$fixture"
-  assert_file_line 'pkgrel=2' "$fixture"
+  assert_file_line 'pkgver=9.8.7' "$test_dir/PKGBUILD"
+  assert_file_line 'pkgrel=2' "$test_dir/PKGBUILD"
+  assert_file_line "  '$checksum'" "$test_dir/PKGBUILD"
 }
 
 main() {
-  test_dir="$(mktemp -d "${TMPDIR:-/tmp}/ravn-sessionizer-automation-test.XXXXXX")"
-  trap 'rm -rf "$test_dir"' EXIT
-
-  test_retired_automation_is_gone
-  test_root_has_no_stray_files
-  test_update_refuses_to_overwrite_skip
-  test_update_still_serves_a_fixed_checksum
+  setup
+  test_pkgbuild_uses_tag_archive
+  test_check_detects_release
+  test_check_exits_clean_without_releases
+  test_check_survives_missing_upstream_repo
+  test_update_changes_version_and_resets_release
+  test_check_sees_matching_package
   test_same_version_checksum_change_increments_release
-  printf 'PASS: guarded updater contracts\n'
+  printf 'PASS: upstream automation contracts\n'
 }
 
 main "$@"
